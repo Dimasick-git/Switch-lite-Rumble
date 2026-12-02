@@ -40,6 +40,13 @@ bool Read(const char* path, char* text, size_t capacity) {
 }
 bool Write(const char* path, const char* text) {
     const size_t size=std::strlen(text);
+    // The folder is created only when game volume mode has state to keep.
+    static bool directory_ready=false;
+    if (!directory_ready) {
+        AMS_UNUSED(fs::CreateDirectory("sdmc:/config"));
+        AMS_UNUSED(fs::CreateDirectory("sdmc:/config/ryz-lite-rumble"));
+        directory_ready=true;
+    }
     AMS_UNUSED(fs::CreateFile(path,0));
     fs::FileHandle file;
     if (R_FAILED(fs::OpenFile(&file,path,fs::OpenMode_Write))) return false;
@@ -68,13 +75,21 @@ bool SaveCheckpoint(const SystemLevel& value) {
     if (R_SUCCEEDED(rc) && clear_checkpoint) AMS_UNUSED(fs::DeleteFile(Checkpoint));
     return rc;
 }
+// One pm:dmnt session for the life of the worker, not one per query.
+bool pm_ready=false;
 ::Result App(u64& pid,u64& program) {
     pid=program=0;
-    ::Result rc=pmdmntInitialize();
-    if (R_FAILED(rc)) return rc;
-    rc=pmdmntGetApplicationProcessId(&pid);
+    if (!pm_ready) {
+        const ::Result rc=pmdmntInitialize();
+        if (R_FAILED(rc)) return rc;
+        pm_ready=true;
+    }
+    ::Result rc=pmdmntGetApplicationProcessId(&pid);
     if (R_SUCCEEDED(rc)) rc=pmdmntGetProgramId(&program,pid);
-    pmdmntExit(); return rc;
+    // pm answers "no application" with its own module; anything else means
+    // the session itself is broken and is opened again next time.
+    if (R_FAILED(rc) && R_MODULE(rc)!=15) { pmdmntExit(); pm_ready=false; }
+    return rc;
 }
 struct Tune {
     Service service{};
@@ -143,7 +158,9 @@ void Main(void*) {
         u64 pid=0,program=0,candidate=0,stable_since=0,last_app=0,last_context=0,last_external=0,last_change=0,armed_at=0;
         u32 raw_keys=0,stable_keys=0; u64 raw_since=0;
         AudioTarget output=AudioTarget_Invalid;
-        u64 traced_pid=0,last_ui_log=0,logged_calls=0,last_wire_log=0,last_state_log=0;
+        u64 traced_pid=0,last_ui_log=0,logged_calls=0,last_wire_log=0,last_state_log=0,last_pin=0;
+        struct LoggedState { bool active,haptics,requested; u64 pid; u32 output,gain,error; bool operator==(const LoggedState&) const=default; };
+        LoggedState logged_state{};
         ryz::rumble::VolumeRocker rocker;
         for (;;) {
             const u64 now=Now();
@@ -169,6 +186,7 @@ void Main(void*) {
             }
             if (now-last_context>=50) {
                 if (R_FAILED(audctlGetActiveOutputTarget(&output))) output=AudioTarget_Invalid;
+                SetOutputTarget(output); // haptics stay silent in headphones
                 last_context=now;
             }
             const bool usable=requested.load() && Enabled() && pid!=0 && output==AudioTarget_Speaker;
@@ -260,10 +278,18 @@ void Main(void*) {
                 }
                 // The native OS still receives these buttons. Pin only the
                 // speaker target; never force headphones/BT to full volume.
-                s32 actual=maximum;
-                rc=audctlGetTargetVolume(&actual,AudioTarget_Speaker);
-                if (R_SUCCEEDED(rc) && actual!=maximum) rc=audctlSetTargetVolume(AudioTarget_Speaker,maximum);
-                target_level.store(R_SUCCEEDED(rc)?static_cast<u32>(maximum):0);
+                // The native handler moves the target on a press, so look on
+                // every pass around one and every 50 ms otherwise.
+                const bool pressing=reading || stable_keys || ui!=NoUiRequest ||
+                    (last_button_held.load() && now-last_button_held.load()<500);
+                rc=0;
+                if (pressing || now-last_pin>=50) {
+                    s32 actual=maximum;
+                    rc=audctlGetTargetVolume(&actual,AudioTarget_Speaker);
+                    if (R_SUCCEEDED(rc) && actual!=maximum) rc=audctlSetTargetVolume(AudioTarget_Speaker,maximum);
+                    target_level.store(R_SUCCEEDED(rc)?static_cast<u32>(maximum):0);
+                    last_pin=now;
+                }
                 if (now-last_external>=200) {
                     float master=1; bool mute=false;
                     if (R_SUCCEEDED(rc)) rc=audctlGetSystemOutputMasterVolume(&master);
@@ -289,7 +315,7 @@ void Main(void*) {
             const bool input_idle=!reading && !stable_keys &&
                 (!last_button_held.load() || now-last_button_held.load()>=200);
             if (input_idle) MaintainRuntime();
-            if (input_idle && now-last_wire_log>=1000) {
+            if (input_idle && LogEnabled() && now-last_wire_log>=1000) {
                 last_wire_log=now;
                 for(auto& call:wire_calls) {
                     const u64 count=call.count.load();if(count==call.reported)continue;
@@ -298,7 +324,7 @@ void Main(void*) {
                     Log(text);call.reported=count;
                 }
             }
-            if (input_idle && now-last_ui_log>=1000 && ui_calls.load()!=logged_calls) {
+            if (input_idle && LogEnabled() && now-last_ui_log>=1000 && ui_calls.load()!=logged_calls) {
                 logged_calls=ui_calls.load();last_ui_log=now;
                 char report[280];
                 util::SNPrintf(report,sizeof(report),"volume UI: calls=%llu served=%llu child=%llu clients=%u am=%u reads=%llu writes=%llu step=%u last=%u target=%u value=%d echoes=%llu hud=%llu/%llu",
@@ -309,12 +335,13 @@ void Main(void*) {
                     static_cast<unsigned long long>(ui_button_echoes.load()),static_cast<unsigned long long>(hud_patched.load()),static_cast<unsigned long long>(hud_received.load()));
                 Log(report);
             }
-            if(input_idle && now-last_state_log>=5000) {
-                last_state_log=now;
-                char text[160];util::SNPrintf(text,sizeof(text),"volume state: active=%u haptics=%u requested=%u pid=%llu output=%u gain=%u keys=%u error=%08X",
+            // The state goes to the journal when it changes, not every 5 s.
+            const LoggedState state{active,Enabled(),requested.load(),pid,static_cast<u32>(output),level.load(),error.load()};
+            if(input_idle && LogEnabled() && !(state==logged_state) && now-last_state_log>=1000) {
+                last_state_log=now; logged_state=state;
+                Logf("volume state: active=%u haptics=%u requested=%u pid=%llu output=%u gain=%u keys=%u error=%08X",
                     active?1u:0u,Enabled()?1u:0u,requested.load()?1u:0u,static_cast<unsigned long long>(pid),
                     static_cast<u32>(output),level.load(),keys.load(),error.load());
-                Log(text);
             }
             if (dirty && stable_keys==0 && now-last_change>=500) {
                 char text[64]; util::SNPrintf(text,sizeof(text),"gain=%u\n",wanted);
@@ -327,7 +354,9 @@ void Main(void*) {
             }
             flags.store(1u|2u|(serviceIsActive(&tune.service)?4u:0u)|(active?8u:0u)|
                 (output==AudioTarget_Speaker?16u:0u)|(requested.load()?32u:0u));
-            os::SleepThread(TimeSpan::FromMilliSeconds(active?2:50));
+            // 4 ms is under the 8 ms debounce; 2 ms only doubled the IPC load
+            // on core 3 and on the audio service.
+            os::SleepThread(TimeSpan::FromMilliSeconds(active?4:50));
         }
         active_pid.store(0); active_program.store(0); flags.store(1);
         os::SleepThread(TimeSpan::FromSeconds(1));

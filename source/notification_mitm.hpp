@@ -17,6 +17,7 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::ryzrumble::ipc, INotificationService, RYZ_NOTI
 namespace ams::ryzrumble {
 void ObserveOverlayVolume(bool patched);
 class NotificationReceiver {
+    SessionTicket ticket;
     std::shared_ptr<::Service> native;
     bool overlay=false;
     static bool IsOverlay(const NotificationSource& source) {
@@ -63,13 +64,16 @@ public:
 };
 static_assert(ipc::IsINotificationReceiver<NotificationReceiver>);
 class Notifications : public sf::MitmServiceImplBase {
+    SessionTicket ticket;
 public:
     using MitmServiceImplBase::MitmServiceImplBase;
     static bool ShouldMitm(const sm::MitmProcessInfo& client) {
         const u64 id=client.program_id.value;
-        return IsLite() && (client.override_status.IsHbl() || (id>=0x0100000000001000ULL && id<0x0100000000002000ULL));
+        return IsLite() && (client.override_status.IsHbl() || (id>=0x0100000000001000ULL && id<0x0100000000002000ULL)) &&
+            HaveSessionRoom();
     }
     Result OpenReceiver(sf::Out<sf::SharedPointer<ipc::INotificationReceiver>> out) {
+        if (!HaveSessionRoom(2)) R_THROW(sm::mitm::ResultShouldForwardToSession());
         auto native=std::shared_ptr<::Service>(new ::Service{},[](::Service* s){serviceClose(s);delete s;});
         R_TRY(serviceDispatch(m_forward_service.get(),0,.out_num_objects=1,.out_objects=native.get()));
         const sf::cmif::DomainObjectId id{serviceGetObjectId(native.get())};

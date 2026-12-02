@@ -3,7 +3,8 @@
 
 namespace ams {
 namespace {
-alignas(os::MemoryPageSize) constinit u8 heap[512 * 1024];
+// Session objects are the main users: 48 sessions take well under 100 KB.
+alignas(os::MemoryPageSize) constinit u8 heap[256 * 1024];
 alignas(0x40) constinit u8 fs_heap[32 * 1024];
 constinit lmem::HeapHandle fs_heap_handle;
 void* AllocateFs(size_t size) { return lmem::AllocateFromExpHeap(fs_heap_handle, size); }
@@ -28,6 +29,8 @@ void FinalizeSystemModule() {}
 void NORETURN Exit(int code) { AMS_UNUSED(code); AMS_ABORT("Ryz rumble module exited"); }
 void Main() {
     ryzrumble::Initialize();
+    // Other models have no speakers to drive: no MITM, no threads, no SD writes.
+    if (!ryzrumble::IsLite()) ryzrumble::StandDown();
     ryzrumble::StartAudio();
     ryzrumble::Log("starting HID MITM server");
     ryzrumble::RunServer();

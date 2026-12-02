@@ -13,4 +13,9 @@ constexpr bool ShouldHookClient(std::uint64_t program, bool hbl, bool lite) {
     const bool game = program >= 0x0100000000010000ULL && program < 0x4000000000000000ULL;
     return hbl || applet || game;
 }
+// A game or homebrew: while one holds a HID session the haptic stream stays
+// open, so its first vibration is not delayed by opening the audio output.
+constexpr bool IsApplicationClient(std::uint64_t program, bool hbl) {
+    return hbl || (program >= 0x0100000000010000ULL && program < 0x4000000000000000ULL);
+}
 }

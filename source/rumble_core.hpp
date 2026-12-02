@@ -20,8 +20,8 @@ inline bool IsVirtual(std::uint32_t handle) {
     return style == 4 && (player == 0x20 || player == 0) && side < 2 && (handle >> 24) == 0;
 }
 inline unsigned Side(std::uint32_t handle) { return (handle >> 16) & 1; }
-// Mirror standard HD-rumble handles into the Lite speakers. Only IsVirtual
-// handles are consumed; external-controller commands must still be forwarded.
+// Standard HD-rumble handles that can be played on the Lite speakers. Only
+// IsVirtual handles are always consumed; the rest only while no real motor is mounted.
 inline bool IsRenderable(std::uint32_t handle) {
     const unsigned style = handle & 0xff, player = (handle >> 8) & 0xff;
     const unsigned side = (handle >> 16) & 0xff;
@@ -36,98 +36,229 @@ inline bool Valid(const Value& v) {
            v.amp_low >= 0 && v.amp_low <= 1 && v.amp_high >= 0 && v.amp_high <= 1 &&
            v.freq_low >= 0 && v.freq_high >= 0;
 }
+inline float Amplitude(const Value& v) { return std::max(v.amp_low, v.amp_high); }
 
 struct Levels { float left = 0, right = 0; };
-class State {
-    static constexpr unsigned Slots = 9 * 7 * 2;
-    std::uint64_t owner = 0;
-    std::array<Value,Slots> values{};
-    std::array<std::uint64_t,Slots> updated{};
-    std::array<float,Slots> pending{};
-    std::array<std::uint64_t,Slots> pending_at{};
-    static unsigned Slot(std::uint32_t handle) {
-        if (!IsRenderable(handle)) return Slots;
-        const unsigned player = (handle >> 8) & 0xff;
-        const unsigned style = handle & 0xff;
-        const unsigned style_slot = style <= 7 ? style - 3 : style == 0x20 ? 5 : 6;
-        return ((player == 0x20 ? 8 : player) * 7 + style_slot) * 2 + Side(handle);
+
+// A real motor keeps the last value until the game sends another one, and the
+// system silences it when the game loses focus. We cannot see focus, so:
+//  - a value is held until it changes, up to max_hold_ms (0 = no limit);
+//  - a game that streams commands (a run of gaps under RunGapMs lasting at
+//    least StreamMs) and then goes quiet was suspended: its values stop after
+//    max(StreamQuietMs, 8 gaps);
+//  - every rise in level is played for at least min_pulse_ms, so an On/Stop
+//    pair a few milliseconds apart is still felt (0 = only until the next block).
+struct HoldRules {
+    unsigned max_hold_ms = 3000;
+    unsigned min_pulse_ms = 50;
+};
+
+class Mixer {
+public:
+    static constexpr unsigned MaxClients = 6;
+    static constexpr unsigned MaxEntries = 16;
+    static constexpr std::uint64_t RunGapMs = 100;
+    static constexpr std::uint64_t StreamMs = 1000;
+    static constexpr std::uint64_t StreamQuietMs = 250;
+    // A pulse the audio never got to (stream still opening) is dropped once
+    // it is this late: a blip long after the event is no feedback.
+    static constexpr std::uint64_t PulseLateMs = 100;
+private:
+    struct Entry { std::uint32_t handle = 0; Value value{}; bool render = false; bool used = false; };
+    struct Pulse { float level = 0; std::uint64_t until = 0; bool rendered = true; };
+    struct Client {
+        std::uint64_t process = 0;
+        std::uint64_t last = 0;      // time of the last command
+        std::uint64_t run_start = 0; // first command of the current run of close commands
+        std::uint64_t gap = 0;       // smoothed gap inside the run, 0 outside a run
+        Entry entries[MaxEntries]{};
+        float level[2]{};
+        Pulse pulses[2]{};
+        bool used = false;
+    };
+    std::array<Client, MaxClients> clients{};
+    static bool Pending(const Pulse& p, std::uint64_t now) {
+        if (p.level <= 0) return false;
+        if (now < p.until) return true;
+        return !p.rendered && now <= p.until + PulseLateMs;
+    }
+
+    Client* Find(std::uint64_t process) {
+        for (auto& c : clients) if (c.used && c.process == process) return &c;
+        return nullptr;
+    }
+    const Client* Find(std::uint64_t process) const {
+        for (const auto& c : clients) if (c.used && c.process == process) return &c;
+        return nullptr;
+    }
+    Client& Allocate(std::uint64_t process) {
+        Client* slot = nullptr;
+        for (auto& c : clients) if (!c.used) { slot = &c; break; }
+        if (!slot) {
+            // Evict the client that has been quiet the longest.
+            slot = &clients[0];
+            for (auto& c : clients) if (c.last < slot->last) slot = &c;
+        }
+        *slot = Client{};
+        slot->process = process;
+        slot->used = true;
+        return *slot;
+    }
+    static Entry* EntryFor(Client& c, std::uint32_t handle) {
+        Entry* free_slot = nullptr;
+        Entry* silent = nullptr;
+        for (auto& e : c.entries) {
+            if (e.used && e.handle == handle) return &e;
+            if (!e.used && !free_slot) free_slot = &e;
+            if (e.used && Amplitude(e.value) == 0 && !silent) silent = &e;
+        }
+        Entry* e = free_slot ? free_slot : silent ? silent : &c.entries[0];
+        *e = Entry{};
+        e->handle = handle;
+        e->used = true;
+        return e;
+    }
+    static void Recompute(Client& c) {
+        c.level[0] = c.level[1] = 0;
+        for (const auto& e : c.entries) if (e.used && e.render)
+            c.level[Side(e.handle)] = std::max(c.level[Side(e.handle)], Amplitude(e.value));
+    }
+    static bool Stale(const Client& c, std::uint64_t now, const HoldRules& rules) {
+        const std::uint64_t quiet = now > c.last ? now - c.last : 0;
+        if (rules.max_hold_ms && quiet > rules.max_hold_ms) return true;
+        if (c.gap && c.last - c.run_start >= StreamMs && quiet > std::max<std::uint64_t>(StreamQuietMs, 8 * c.gap)) return true;
+        return false;
     }
 public:
-    bool Apply(std::uint64_t process, const std::uint32_t* handles, const Value* input,
-               std::size_t count, std::uint64_t now) {
-        if (!handles || !input || count == 0 || count > 16) return false;
+    // render[i] says whether handle i is played on the speakers (no real motor
+    // takes it). The value is stored either way, for GetActual.
+    bool Apply(std::uint64_t process, const std::uint32_t* handles, const Value* input, const bool* render,
+               std::size_t count, std::uint64_t now, const HoldRules& rules) {
+        if (!handles || !input || count == 0 || count > MaxEntries) return false;
         bool any = false;
         for (std::size_t i = 0; i < count; ++i) if (IsRenderable(handles[i])) {
             if (!Valid(input[i])) return false;
             any = true;
         }
         if (!any) return false;
-        if (owner != process) { Clear(); owner = process; }
+        Client* existing = Find(process);
+        Client& c = existing ? *existing : Allocate(process);
+        if (existing && now >= c.last && now - c.last <= RunGapMs) {
+            const std::uint64_t gap = std::max<std::uint64_t>(now - c.last, 1);
+            c.gap = c.gap ? (3 * c.gap + gap + 2) / 4 : gap;
+        } else {
+            c.run_start = now;
+            c.gap = 0;
+        }
+        c.last = now;
         for (std::size_t i = 0; i < count; ++i) {
-            const unsigned slot = Slot(handles[i]);
-            if (slot < Slots) {
-                values[slot] = input[i]; updated[slot] = now;
-                const float amplitude = std::max(input[i].amp_low, input[i].amp_high);
-                if (amplitude > 0 && amplitude >= pending[slot]) {
-                    pending[slot] = amplitude;
-                    pending_at[slot] = now;
-                }
+            if (!IsRenderable(handles[i])) continue;
+            Entry& e = *EntryFor(c, handles[i]);
+            const float before = e.render ? Amplitude(e.value) : 0.f;
+            e.value = input[i];
+            e.render = render ? render[i] : true;
+            const float level = e.render ? Amplitude(e.value) : 0.f;
+            if (level > before + 0.001f) {
+                Pulse& p = c.pulses[Side(handles[i])];
+                if (!Pending(p, now)) p = Pulse{};
+                p.level = std::max(p.level, level);
+                p.until = std::max(p.until, now + rules.min_pulse_ms);
+                p.rendered = false;
             }
         }
+        Recompute(c);
         return true;
     }
-    void Clear() { owner = 0; values.fill(Value{}); updated.fill(0); pending.fill(0); pending_at.fill(0); }
-    void StopOwner(std::uint64_t process) { if (owner == process) Clear(); }
-    Value Actual(std::uint64_t process, std::uint32_t handle) const {
-        const unsigned slot = Slot(handle);
-        return owner == process && slot < Slots ? values[slot] : Value{};
+    void StopOwner(std::uint64_t process) {
+        if (Client* c = Find(process)) *c = Client{};
     }
-    Levels Snapshot(std::uint64_t now, unsigned watchdog_ms, float gain) const {
+    void Clear() { clients.fill(Client{}); }
+    Value Actual(std::uint64_t process, std::uint32_t handle) const {
+        if (const Client* c = Find(process))
+            for (const auto& e : c->entries) if (e.used && e.handle == handle) return e.value;
+        return Value{};
+    }
+    // Held levels only (no pulses), for status and idle decisions.
+    Levels Held(std::uint64_t now, const HoldRules& rules) const {
         Levels out;
-        if (!owner) return out;
-        float* channels[] = {&out.left, &out.right};
-        // Keep device state separate; mix by maximum without summing/clipping.
-        // A Stop affects only the addressed handle, not another controller.
-        for (unsigned i = 0; i < Slots; ++i) {
-            if (now >= updated[i] && (!watchdog_ms || now - updated[i] <= watchdog_ms)) {
-                const float level = std::clamp(gain * std::max(values[i].amp_low, values[i].amp_high), 0.f, 1.f);
-                *channels[i % 2] = std::max(*channels[i % 2], level);
-            }
+        for (const auto& c : clients) if (c.used && !Stale(c, now, rules)) {
+            out.left = std::max(out.left, c.level[0]);
+            out.right = std::max(out.right, c.level[1]);
         }
         return out;
     }
-    // Consume only when filling an audio block. A short on/stop pair between
-    // two fills must still reach one block, while Actual remains the latest
-    // HID value. Pending peaks expire and are never replayed a second time.
-    Levels RenderSnapshot(std::uint64_t now, unsigned watchdog_ms, float gain) {
-        Levels out = Snapshot(now, watchdog_ms, gain);
+    bool Active(std::uint64_t now, const HoldRules& rules) const {
+        const Levels held = Held(now, rules);
+        if (held.left > 0 || held.right > 0) return true;
+        for (const auto& c : clients) if (c.used)
+            for (const auto& p : c.pulses) if (Pending(p, now)) return true;
+        return false;
+    }
+    // Levels for the next audio block. A pulse is played at least once, then
+    // until its time runs out.
+    Levels Render(std::uint64_t now, const HoldRules& rules) {
+        Levels out = Held(now, rules);
         float* channels[] = {&out.left, &out.right};
-        for (unsigned i = 0; i < Slots; ++i) {
-            if (now >= pending_at[i] && (!watchdog_ms || now - pending_at[i] <= watchdog_ms))
-                *channels[i % 2] = std::max(*channels[i % 2], std::clamp(gain * pending[i], 0.f, 1.f));
+        for (auto& c : clients) {
+            if (!c.used) continue;
+            for (unsigned side = 0; side < 2; ++side) {
+                Pulse& p = c.pulses[side];
+                if (Pending(p, now)) *channels[side] = std::max(*channels[side], p.level);
+                p.rendered = true;
+                if (now >= p.until) p.level = 0;
+            }
         }
-        pending.fill(0);
         return out;
     }
 };
 
+// Fixed-frequency carrier, left and right in antiphase. The phase counts
+// samples modulo the sample rate, so any whole frequency is exact.
 class Synth {
-    unsigned phase = 0;
+public:
+    static constexpr unsigned SampleRate = 48000;
+    static constexpr unsigned TableSize = 1024;
+private:
+    std::uint32_t phase = 0, hz = 225;
     float left = 0, right = 0;
+    static const float* Table() {
+        static float table[TableSize + 1];
+        static bool ready = false;
+        if (!ready) {
+            for (unsigned i = 0; i <= TableSize; ++i)
+                table[i] = static_cast<float>(std::sin(i * (6.2831853071795864769 / TableSize)));
+            ready = true;
+        }
+        return table;
+    }
     static float Slew(float current, float target) {
-        constexpr float step = 1.f / 240.f; // 5 ms edge smoothing
-        return current < target ? std::min(target, current + step) : std::max(target, current - step);
+        constexpr float attack = 1.f / 96.f;   // 2 ms to full scale
+        constexpr float release = 1.f / 240.f; // 5 ms to silence
+        return current < target ? std::min(target, current + attack) : std::max(target, current - release);
     }
 public:
+    explicit Synth(unsigned frequency = 225) { SetFrequency(frequency); Table(); }
+    void SetFrequency(unsigned frequency) { hz = std::clamp(frequency, 40u, 1000u); }
+    unsigned Frequency() const { return hz; }
+    bool Silent() const { return left == 0 && right == 0; }
     void Render(std::int16_t* pcm, std::size_t frames, Levels target, unsigned strength) {
-        const float scale = std::min(strength, 1000u) / 1000.f;
+        const float* table = Table();
+        const float scale = 32767.f * (std::min(strength, 1000u) / 1000.f);
+        target.left = std::isfinite(target.left) ? std::clamp(target.left, 0.f, 1.f) : 0.f;
+        target.right = std::isfinite(target.right) ? std::clamp(target.right, 0.f, 1.f) : 0.f;
         for (std::size_t i = 0; i < frames; ++i) {
             left = Slew(left, target.left); right = Slew(right, target.right);
-            const float carrier = left == 0 && right == 0 ? 0.f :
-                static_cast<float>(std::sin(phase * (6.2831853071795864769 / 640.0)));
-            pcm[2 * i] = static_cast<std::int16_t>(std::lround(32767.f * scale * left * carrier));
-            pcm[2 * i + 1] = static_cast<std::int16_t>(std::lround(-32767.f * scale * right * carrier));
-            phase = (phase + 3) % 640; // Exactly 225 Hz at 48 kHz
+            float carrier = 0;
+            if (left != 0 || right != 0) {
+                const float position = phase * (static_cast<float>(TableSize) / SampleRate);
+                const unsigned index = std::min(static_cast<unsigned>(position), TableSize - 1);
+                const float fraction = position - index;
+                carrier = table[index] + (table[index + 1] - table[index]) * fraction;
+            }
+            pcm[2 * i] = static_cast<std::int16_t>(std::lround(scale * left * carrier));
+            pcm[2 * i + 1] = static_cast<std::int16_t>(std::lround(-scale * right * carrier));
+            phase += hz;
+            if (phase >= SampleRate) phase -= SampleRate;
         }
     }
 };

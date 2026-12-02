@@ -39,6 +39,7 @@ template<> struct ServiceDispatchTraits<ams::ryzrumble::ipc::IAudctlSession> {
 namespace ams::ryzrumble {
 Result RegisterAudctlChild(sf::OutMoveHandle out,std::shared_ptr<::Service> child,const sm::MitmProcessInfo& client);
 class Audctl : public sf::MitmServiceImplBase {
+    SessionTicket ticket;
     bool am_client;
 public:
     Audctl(std::shared_ptr<::Service>&& service,const sm::MitmProcessInfo& client)
@@ -48,7 +49,8 @@ public:
     ~Audctl() { CloseVolumeUiSession(am_client); }
     static bool ShouldMitm(const sm::MitmProcessInfo& client) {
         const u64 id=client.program_id.value;
-        return IsLite() && (client.override_status.IsHbl() || id==0x0100000000000023ULL || (id>=0x0100000000001000ULL && id<0x0100000000002000ULL));
+        return IsLite() && (client.override_status.IsHbl() || id==0x0100000000000023ULL || (id>=0x0100000000001000ULL && id<0x0100000000002000ULL)) &&
+            HaveSessionRoom();
     }
     Result GetTargetVolume(sf::Out<s32> out,u32 target) {
         s32 value=0;
@@ -80,6 +82,7 @@ inline Result Audctl::CreateController(sf::OutMoveHandle out) {
     // A domain response needs an object ID, not a moved session handle. Leave
     // that transport native until there is a domain-aware output processor.
     if (serviceIsDomain(m_forward_service.get())) R_THROW(sm::mitm::ResultShouldForwardToSession());
+    if (!HaveSessionRoom(2)) R_THROW(sm::mitm::ResultShouldForwardToSession());
     Log("audctl child: native open begin");
     auto child=std::shared_ptr<::Service>(new ::Service{},[](::Service* service) {serviceClose(service);delete service;});
     const ::Result rc=serviceDispatch(m_forward_service.get(),5000,.out_num_objects=1,.out_objects=child.get());

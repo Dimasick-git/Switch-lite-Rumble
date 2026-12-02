@@ -27,6 +27,7 @@ AMS_SF_DEFINE_INTERFACE(ams::ryzrumble::ipc, IStatus, RYZ_STATUS_METHODS, 0x5259
 
 namespace ams::ryzrumble {
 class StatusService {
+    SessionTicket ticket;
 public:
     Result GetStatus(sf::Out<ryz::rumble::DebugStatus> out) { out.SetValue(GetDebugStatus()); R_SUCCEED(); }
     Result GetClients(sf::Out<ryz::rumble::ClientStatus> out) { out.SetValue(GetClientStatus()); R_SUCCEED(); }
@@ -36,6 +37,7 @@ public:
     Result GetAudioTransport(sf::Out<ryz::rumble::AudioTransportStatus> out) { out.SetValue(GetAudioTransportStatus()); R_SUCCEED(); }
 };
 class ActiveList {
+    SessionTicket ticket;
     std::shared_ptr<::Service> forward;
 public:
     explicit ActiveList(std::shared_ptr<::Service>&& service) : forward(std::move(service)) {}
@@ -50,17 +52,22 @@ public:
 };
 
 class Hid : public sf::MitmServiceImplBase {
+    SessionTicket ticket;
     ryz::rumble::HandleRouting routing;
     ::Result ProbeMounted(bool* mounted, u32 handle, u64 aruid);
     ryz::rumble::Route RouteFor(u32 handle, u64 aruid);
 public:
     Hid(std::shared_ptr<::Service>&& service, const sm::MitmProcessInfo& client)
-        : MitmServiceImplBase(std::move(service), client) { SessionOpened(client.process_id.value, client.program_id.value); }
+        : MitmServiceImplBase(std::move(service), client) {
+        SessionOpened(client.process_id.value, client.program_id.value,
+            ryz::rumble::IsApplicationClient(client.program_id.value, client.override_status.IsHbl()));
+    }
     ~Hid() { SessionClosed(m_client_info.process_id.value); }
     static bool ShouldMitm(const sm::MitmProcessInfo& client) {
         // Acquire game sessions even while feedback is muted. Otherwise
         // enabling it later cannot replace the game's already-open HID handle.
-        const bool accepted = ryz::rumble::ShouldHookClient(client.program_id.value, client.override_status.IsHbl(), IsLite());
+        const bool accepted = ryz::rumble::ShouldHookClient(client.program_id.value, client.override_status.IsHbl(), IsLite()) &&
+            HaveSessionRoom();
         ObserveClient(client.program_id.value, accepted);
         return accepted;
     }

@@ -67,7 +67,10 @@ Result Hid::SendValue(u32 handle, ryz::rumble::Value value, sf::ClientAppletReso
     if (!IsLite() || !ryz::rumble::IsRenderable(handle) || !ryz::rumble::Valid(value))
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     const auto route = RouteFor(handle, aruid.GetValue().value);
-    if (Enabled() && !Publish(m_client_info.process_id.value, m_client_info.program_id.value, &handle, &value, 1))
+    // A mounted controller plays the command itself; the speakers would only
+    // double it. The value is still kept for GetActual.
+    const bool render = route == ryz::rumble::Route::Emulated;
+    if (Enabled() && !Publish(m_client_info.process_id.value, m_client_info.program_id.value, &handle, &value, &render, 1))
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     if (route == ryz::rumble::Route::Native) R_THROW(sm::mitm::ResultShouldForwardToSession());
     R_SUCCEED();
@@ -91,6 +94,7 @@ Result Hid::IsMounted(sf::Out<bool> out, u32 handle, sf::ClientAppletResourceUse
     R_SUCCEED();
 }
 Result Hid::CreateList(sf::Out<sf::SharedPointer<ipc::IActiveList>> out) {
+    if (!HaveSessionRoom(2)) R_THROW(sm::mitm::ResultShouldForwardToSession());
     auto service = std::shared_ptr<::Service>(new ::Service{}, [](::Service* s) { serviceClose(s); delete s; });
     R_TRY(serviceDispatch(m_forward_service.get(), 203, .out_num_objects = 1, .out_objects = service.get()));
     out.SetValue(sf::CreateSharedObjectEmplaced<ipc::IActiveList, ActiveList>(std::move(service)));
@@ -112,7 +116,7 @@ Result Hid::SendValues(u64 aruid, const sf::InPointerArray<u32>& handles, const 
         emulated[i] = RouteFor(handles[i], aruid) == ryz::rumble::Route::Emulated;
         emulated_count += emulated[i] ? 1 : 0;
     }
-    if (Enabled() && !Publish(m_client_info.process_id.value, m_client_info.program_id.value, handles.GetPointer(), values.GetPointer(), count))
+    if (Enabled() && !Publish(m_client_info.process_id.value, m_client_info.program_id.value, handles.GetPointer(), values.GetPointer(), emulated, count))
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     if (!emulated_count) R_THROW(sm::mitm::ResultShouldForwardToSession());
     // Filter only emulated devices; preserve all mounted/native handles and ARUID.
@@ -131,23 +135,23 @@ Result Hid::SendValues(u64 aruid, const sf::InPointerArray<u32>& handles, const 
 namespace {
 struct Options {
     static constexpr size_t PointerBufferSize = 0x1000;
-    static constexpr size_t MaxDomains = 8;
-    static constexpr size_t MaxDomainObjects = 128;
+    static constexpr size_t MaxDomains = 16;
+    static constexpr size_t MaxDomainObjects = 256;
     static constexpr bool CanDeferInvokeRequest = false;
     static constexpr bool CanManageMitmServers = true;
 };
-class Manager final : public sf::hipc::ServerManager<4, Options, 32> {
+// The library aborts the whole module when a session cannot be allocated.
+// ShouldMitm leaves new clients to the native services well before that.
+class Manager final : public sf::hipc::ServerManager<4, Options, SessionCapacity> {
     Result OnNeedsToAccept(int port, Server* server) override {
         if (port == 1) R_RETURN(AcceptImpl(server,
             sf::CreateSharedObjectEmplaced<ipc::IStatus, StatusService>()));
         std::shared_ptr<::Service> forward;
         sm::MitmProcessInfo client;
         server->AcknowledgeMitmSession(&forward, &client);
-        char text[112];
-        std::snprintf(text, sizeof(text), "%s session game=%016llX pid=%llu", port==3?"ovln:rcv":port==2?"audctl":"HID",
+        Logf("%s session game=%016llX pid=%llu", port==3?"ovln:rcv":port==2?"audctl":"HID",
             static_cast<unsigned long long>(client.program_id.value),
             static_cast<unsigned long long>(client.process_id.value));
-        Log(text);
         if(port==3) R_RETURN(AcceptMitmImpl(server,
             sf::CreateSharedObjectEmplaced<ipc::INotificationService, Notifications>(decltype(forward)(forward),client),forward));
         if(port==2) R_RETURN(AcceptMitmImpl(server,

@@ -22,16 +22,18 @@ int main() {
         const std::uint32_t handles[]{left, left | 0x10000};
         const Value on{.1125f, 160.f, .05f, 320.f}, off{};
         const Value values[]{on, on};
-        State state;
-        assert(state.Apply(1, handles, values, 2, 100));
-        const auto linear = state.Snapshot(100, 1000, 2);
+        const HoldRules rules{3000, 50};
+        Mixer mixer;
+        assert(mixer.Apply(1, handles, values, nullptr, 2, 100, rules));
+        const auto held = mixer.Held(100, rules);
+        const Levels linear{held.left * 2, held.right * 2}; // gain_percent=200
         assert(Peak(SpeakerResponse(linear, false)) == 7373);
         const int boosted = Peak(SpeakerResponse(linear, true));
         assert(boosted > 15500 && boosted < 15600);
-        assert(state.Actual(1, left).amp_low == .1125f);
-        assert(state.Apply(1, &handles[0], &off, 1, 110));
-        assert(SpeakerResponse(state.Snapshot(110, 1000, 2), true).left == 0);
-        assert(SpeakerResponse(state.Snapshot(1200, 1000, 2), true).right == 0);
+        assert(mixer.Actual(1, left).amp_low == .1125f);
+        assert(mixer.Apply(1, &handles[0], &off, nullptr, 1, 110, rules));
+        assert(SpeakerResponse(mixer.Held(110, rules), true).left == 0);
+        assert(SpeakerResponse(mixer.Held(3200, rules), true).right == 0);
     }
     float previous = -1;
     for (unsigned i = 0; i <= 1000; ++i) {

@@ -7,7 +7,23 @@
 namespace {
 constexpr const char* TestLog = "sdmc:/config/ryz-lite-rumble/test-client.log";
 bool report_saved = false;
+// Like the module and the overlays: the report goes to the card only while
+// sdmc:/config/ryazhahand/log.flag exists. Asked once, without opening the
+// file (stat() would open it).
+bool LogOn() {
+    static int state = -1;
+    if (state >= 0) return state == 1;
+    FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) return false;
+    FsDirEntryType type{};
+    const Result rc = fsFsGetEntryType(sd, "/config/ryazhahand/log.flag", &type);
+    if (R_SUCCEEDED(rc)) state = type == FsDirEntryType_File ? 1 : 0;
+    else if (R_MODULE(rc) == 2 && R_DESCRIPTION(rc) == 1) state = 0; // fs: path not found
+    else return false;
+    return state == 1;
+}
 void trace(const char* stage, Result rc, u32 detail = 0) {
+    if (!LogOn()) return;
     if (FILE* file = std::fopen(TestLog, "a")) {
         std::fprintf(file, "%s result=%08X detail=%08X\n", stage, rc, detail);
         std::fclose(file);
@@ -18,11 +34,13 @@ void trace(const char* stage, Result rc, u32 detail = 0) {
 
 int main(int, char**) {
     consoleInit(nullptr);
-    mkdir("sdmc:/config", 0777);
-    mkdir("sdmc:/config/ryz-lite-rumble", 0777);
-    // One report per launch; no per-frame SD writes.
-    if (FILE* file = std::fopen(TestLog, "w")) std::fclose(file);
-    trace("test-client 0.21.0 launched", 0);
+    if (LogOn()) {
+        mkdir("sdmc:/config", 0777);
+        mkdir("sdmc:/config/ryz-lite-rumble", 0777);
+        // One report per launch; no per-frame SD writes.
+        if (FILE* file = std::fopen(TestLog, "w")) std::fclose(file);
+    }
+    trace("test-client 0.22.0 launched", 0);
     u64 module_pid = 0, host_program = 0;
     Result module_rc = pmdmntInitialize();
     if (R_SUCCEEDED(module_rc)) {
@@ -30,7 +48,7 @@ int main(int, char**) {
         u64 self_pid = 0;
         Result host_rc = svcGetProcessId(&self_pid, CUR_PROCESS_HANDLE);
         if (R_SUCCEEDED(host_rc)) host_rc = pmdmntGetProgramId(&host_program, self_pid);
-        if (FILE* file = std::fopen(TestLog, "a")) {
+        if (FILE* file = LogOn() ? std::fopen(TestLog, "a") : nullptr) {
             std::fprintf(file, "host-program result=%08X id=%016llX\n", host_rc,
                 static_cast<unsigned long long>(host_program));
             std::fclose(file);
@@ -148,7 +166,7 @@ int main(int, char**) {
             volume_rc = serviceDispatchOut(&status_service, 3, volume);
             ui_rc = serviceDispatchOut(&status_service, 4, ui);
             transport_rc = serviceDispatchOut(&status_service, 5, transport);
-            if (FILE* file = std::fopen(TestLog, "a")) {
+            if (FILE* file = LogOn() ? std::fopen(TestLog, "a") : nullptr) {
                 std::fprintf(file, "snapshot status=%08X flags=%X sessions=%u seen=%llu published=%llu hook=%08X audio=%08X queries=%llu accepted=%llu query=%016llX session=%016llX\n",
                     status_rc, debug.flags, debug.clients,
                     static_cast<unsigned long long>(debug.seen), static_cast<unsigned long long>(debug.rendered),
@@ -171,7 +189,7 @@ int main(int, char**) {
             }
             checked = armGetSystemTick();
         }
-        std::printf("\x1b[2J\x1b[HRyz Lite rumble 0.21.0: real HID IPC test\n\n"
+        std::printf("\x1b[2J\x1b[HRyz Lite rumble 0.22.0: real HID IPC test\n\n"
             "Module lookup: %08X PID=%llu\n"
             "Host program: %016llX\n"
             "Fresh SM HID: %08X | Y: %s\n"
@@ -194,8 +212,8 @@ int main(int, char**) {
             "X: single command 201, both sides, 500 ms\n"
             "L/R: left/right only, 500 ms\nZL: short pulse, 30 ms\nB: stop\nPLUS: exit\n\n"
             "Last command result: %08X\nState: %s\n\n"
-            "Client report: /config/ryz-lite-rumble/test-client.log\n"
-            "Module log: /config/ryz-lite-rumble/runtime.log\n",
+            "Reports are written only with /config/ryazhahand/log.flag:\n"
+            "/config/ryz-lite-rumble/test-client.log and runtime.log\n",
             module_rc, static_cast<unsigned long long>(module_pid), static_cast<unsigned long long>(host_program), fresh_hid_rc, mode_names[device_mode],
             static_cast<unsigned long long>(clients.queries), static_cast<unsigned long long>(clients.accepted), debug.clients,
             status_rc, debug.flags, debug.mitm_result, debug.audio_error,
@@ -204,7 +222,7 @@ int main(int, char**) {
             volume.target_volume, volume.last_error, volume.key_mask, static_cast<unsigned long long>(volume.changes), ui_rc,ui.am_clients,ui.step,static_cast<unsigned long long>(ui.reads),static_cast<unsigned long long>(ui.writes),
             transport_rc,transport.stream_gain,transport.process_gain,transport.process_result,
             static_cast<unsigned long long>(transport.played_frames),transport.max_refill_ms,static_cast<unsigned long long>(transport.slow_refills),transport.wait_timeouts,
-            report_saved ? "saved" : "WRITE FAILED",
+            !LogOn() ? "off (no log.flag)" : report_saved ? "saved" : "WRITE FAILED",
             initialized, info_rc, static_cast<unsigned>(info.type), static_cast<unsigned>(info.position),
             mounted_rc, mounted ? "yes" : "no", permitted_rc, permitted ? "yes" : "no", last, active ? "on" : "stopped");
         consoleUpdate(nullptr);
